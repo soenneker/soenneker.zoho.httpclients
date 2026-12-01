@@ -45,7 +45,7 @@
 
     <ItemGroup>
         <PackageReference Include="Soenneker.Extensions.Configuration" Version="11.0.920" />
-        <PackageReference Include="Soenneker.Hashing.XxHash" Version="11.0.142" />
-        <PackageReference Include="Soenneker.Utils.HttpClientCache" Version="11.0.2173" />
+        <PackageReference Include="Soenneker.Hashing.XxHash" Version="11.0.143" />
+        <PackageReference Include="Soenneker.Utils.HttpClientCache" Version="11.0.2175" />
     </ItemGroup>
 </Project>
