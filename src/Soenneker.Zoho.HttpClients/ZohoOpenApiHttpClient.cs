@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Collections.Generic;
 using System.Net.Http;
@@ -20,11 +19,16 @@ public sealed class ZohoOpenApiHttpClient : IZohoOpenApiHttpClient
     private readonly IHttpClientCache _httpClientCache;
     private readonly IConfiguration _configuration;
     private readonly string _baseUrl;
+    private volatile Uri? _configuredUri;
     private readonly string _authHeaderName;
-    private readonly string _authHeaderValueTemplate;
-    private readonly string _clientIdPrefix = $"{nameof(ZohoOpenApiHttpClient)}:{Guid.NewGuid():N}";
+    private const string _defaultTemplate = "Zoho-oauthtoken {token}";
+    private readonly string? _authHeaderValueTemplate;
+    private readonly string _clientIdPrefix = CreateCacheKey();
+
     private readonly ConditionalWeakTable<string, ClientLookup> _lookups = new();
-    private readonly ConcurrentDictionary<string, byte> _clientIds = new();
+    private readonly Lock _clientIdsLock = new();
+    private string? _firstClientId;
+    private HashSet<string>? _otherClientIds;
 
     private const string _prodBaseUrl = "https://www.zohoapis.com/crm/v8/";
 
@@ -34,7 +38,7 @@ public sealed class ZohoOpenApiHttpClient : IZohoOpenApiHttpClient
         _configuration = config;
         _baseUrl = config["Zoho:ClientBaseUrl"] ?? _prodBaseUrl;
         _authHeaderName = config["Zoho:AuthHeaderName"] ?? "Authorization";
-        _authHeaderValueTemplate = config["Zoho:AuthHeaderValueTemplate"] ?? "Zoho-oauthtoken {token}";
+        _authHeaderValueTemplate = config["Zoho:AuthHeaderValueTemplate"];
     }
 
     public ValueTask<HttpClient> Get(CancellationToken cancellationToken = default)
@@ -55,24 +59,28 @@ public sealed class ZohoOpenApiHttpClient : IZohoOpenApiHttpClient
 
         if (!_lookups.TryGetValue(apiKey, out ClientLookup? lookup) || !string.Equals(lookup.BaseUrl, baseUrl, StringComparison.Ordinal))
         {
-            var baseUri = new Uri(baseUrl.EndsWith('/') ? baseUrl : $"{baseUrl}/", UriKind.Absolute);
+            Uri baseUri = baseUrl == _baseUrl
+                ? _configuredUri ??= new Uri(baseUrl.EndsWith('/') ? baseUrl : $"{baseUrl}/", UriKind.Absolute)
+                : new Uri(baseUrl.EndsWith('/') ? baseUrl : $"{baseUrl}/", UriKind.Absolute);
             string id = GetClientId(apiKey, baseUri);
-            _clientIds.TryAdd(id, 0);
+            TrackClient(id);
             lookup = new ClientLookup(baseUrl, baseUri, id);
             _lookups.AddOrUpdate(apiKey, lookup);
         }
 
         return _httpClientCache.Get(lookup.Id,
-            (apiKey, baseUri: lookup.BaseUri, authHeaderName: _authHeaderName, authHeaderValueTemplate: _authHeaderValueTemplate), static state =>
+            (apiKey, baseUri: lookup.BaseUri, provider: this), static state =>
             {
-                string authHeaderValue = state.authHeaderValueTemplate.Replace("{token}", state.apiKey, StringComparison.Ordinal);
+                string authHeaderValue = state.provider._authHeaderValueTemplate is null
+                    ? "Zoho-oauthtoken " + state.apiKey
+                    : state.provider._authHeaderValueTemplate.Replace("{token}", state.apiKey, StringComparison.Ordinal);
 
                 return new HttpClientOptions
                 {
                     BaseAddress = state.baseUri,
                     DefaultRequestHeaders = new Dictionary<string, string>
                     {
-                        {state.authHeaderName, authHeaderValue},
+                        {state.provider._authHeaderName, authHeaderValue},
                     }
                 };
             }, cancellationToken);
@@ -80,24 +88,53 @@ public sealed class ZohoOpenApiHttpClient : IZohoOpenApiHttpClient
 
     private string GetClientId(string apiKey, Uri baseUri)
     {
-        string value = $"{apiKey}\0{baseUri}\0{_authHeaderName}\0{_authHeaderValueTemplate}";
+        string value = $"{apiKey}\0{baseUri}\0{_authHeaderName}\0{_authHeaderValueTemplate ?? _defaultTemplate}";
 
         return $"{_clientIdPrefix}:{XxHash3Util.Hash(value)}";
     }
 
+    private void TrackClient(string id)
+    {
+        lock (_clientIdsLock)
+        {
+            if (_firstClientId is null)
+                _firstClientId = id;
+            else if (_firstClientId != id)
+                (_otherClientIds ??= new HashSet<string>(StringComparer.Ordinal)).Add(id);
+        }
+    }
+
+    private (string? First, string[] Others) SnapshotClientIds()
+    {
+        // Never hold the lock while calling the cache or awaiting cleanup.
+        lock (_clientIdsLock)
+            return (_firstClientId, _otherClientIds is null ? [] : [.. _otherClientIds]);
+    }
+
+    private static string CreateCacheKey()
+    {
+        Span<byte> bytes = stackalloc byte[16];
+        Guid.NewGuid().TryWriteBytes(bytes);
+        return System.Buffers.Text.Base64Url.EncodeToString(bytes);
+    }
+
     public void Dispose()
     {
-        foreach (string clientId in _clientIds.Keys)
-        {
+        (string? first, string[] others) = SnapshotClientIds();
+        if (first is not null)
+            _httpClientCache.RemoveSync(first);
+
+        foreach (string clientId in others)
             _httpClientCache.RemoveSync(clientId);
-        }
     }
 
     public async ValueTask DisposeAsync()
     {
-        foreach (string clientId in _clientIds.Keys)
-        {
+        (string? first, string[] others) = SnapshotClientIds();
+        if (first is not null)
+            await _httpClientCache.Remove(first);
+
+        foreach (string clientId in others)
             await _httpClientCache.Remove(clientId);
-        }
     }
 }
