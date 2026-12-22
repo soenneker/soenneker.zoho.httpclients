@@ -19,13 +19,13 @@ public sealed class ZohoOpenApiHttpClient : IZohoOpenApiHttpClient
     private readonly IHttpClientCache _httpClientCache;
     private readonly IConfiguration _configuration;
     private readonly string _baseUrl;
-    private volatile Uri? _configuredUri;
+    private Uri? _configuredUri;
     private readonly string _authHeaderName;
     private const string _defaultTemplate = "Zoho-oauthtoken {token}";
     private readonly string? _authHeaderValueTemplate;
-    private readonly string _clientIdPrefix = CreateCacheKey();
+    private string? _clientIdPrefix;
 
-    private readonly ConditionalWeakTable<string, ClientLookup> _lookups = new();
+    private volatile ConditionalWeakTable<string, ClientLookup>? _lookups;
     private readonly Lock _clientIdsLock = new();
     private string? _firstClientId;
     private HashSet<string>? _otherClientIds;
@@ -57,16 +57,8 @@ public sealed class ZohoOpenApiHttpClient : IZohoOpenApiHttpClient
         ArgumentException.ThrowIfNullOrWhiteSpace(apiKey);
         ArgumentException.ThrowIfNullOrWhiteSpace(baseUrl);
 
-        if (!_lookups.TryGetValue(apiKey, out ClientLookup? lookup) || !string.Equals(lookup.BaseUrl, baseUrl, StringComparison.Ordinal))
-        {
-            Uri baseUri = baseUrl == _baseUrl
-                ? _configuredUri ??= new Uri(baseUrl.EndsWith('/') ? baseUrl : $"{baseUrl}/", UriKind.Absolute)
-                : new Uri(baseUrl.EndsWith('/') ? baseUrl : $"{baseUrl}/", UriKind.Absolute);
-            string id = GetClientId(apiKey, baseUri);
-            TrackClient(id);
-            lookup = new ClientLookup(baseUrl, baseUri, id);
-            _lookups.AddOrUpdate(apiKey, lookup);
-        }
+        if (_lookups is not { } lookups || !lookups.TryGetValue(apiKey, out ClientLookup? first) || first.Find(baseUrl) is not { } lookup)
+            lookup = GetOrCreateLookup(apiKey, baseUrl);
 
         return _httpClientCache.Get(lookup.Id,
             (apiKey, baseUri: lookup.BaseUri, provider: this), static state =>
@@ -88,19 +80,41 @@ public sealed class ZohoOpenApiHttpClient : IZohoOpenApiHttpClient
 
     private string GetClientId(string apiKey, Uri baseUri)
     {
+        _clientIdPrefix ??= CreateCacheKey();
         string value = $"{apiKey}\0{baseUri}\0{_authHeaderName}\0{_authHeaderValueTemplate ?? _defaultTemplate}";
 
         return $"{_clientIdPrefix}:{XxHash3Util.Hash(value)}";
     }
 
-    private void TrackClient(string id)
+    private ClientLookup GetOrCreateLookup(string apiKey, string baseUrl)
     {
         lock (_clientIdsLock)
         {
+            // Another caller may have populated this entry while we waited.
+            var lookups = _lookups ??= new ConditionalWeakTable<string, ClientLookup>();
+            if (lookups.TryGetValue(apiKey, out ClientLookup? existing) && existing.Find(baseUrl) is { } cached)
+                return cached;
+
+            Uri baseUri = baseUrl == _baseUrl
+                ? _configuredUri ??= new Uri(baseUrl.EndsWith('/') ? baseUrl : $"{baseUrl}/", UriKind.Absolute)
+                : new Uri(baseUrl.EndsWith('/') ? baseUrl : $"{baseUrl}/", UriKind.Absolute);
+            string id = GetClientId(apiKey, baseUri);
             if (_firstClientId is null)
                 _firstClientId = id;
             else if (_firstClientId != id)
                 (_otherClientIds ??= new HashSet<string>(StringComparer.Ordinal)).Add(id);
+
+            var lookup = new ClientLookup(baseUri, id);
+            if (existing is not null)
+            {
+                // Detach the oldest entry before publishing the new pair.
+                existing.Alternate = null;
+                lookup.Alternate = existing;
+            }
+
+            lookups.AddOrUpdate(apiKey, lookup);
+
+            return lookup;
         }
     }
 
